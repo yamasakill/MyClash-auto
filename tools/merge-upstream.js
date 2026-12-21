@@ -7,6 +7,8 @@ const UPSTREAM_URL = 'https://github.com/AIsouler/MyClash.git';
 const UPSTREAM_BRANCH = 'main';
 const GENERATED_FILE = 'Script/mihomoScript.js';
 const WORKFLOW_PREFIX = '.github/workflows/';
+// fork 不维护 AGENT.md，上游会持续更新它；发生冲突时直接采用上游版本。
+const UPSTREAM_WINS_CONFLICTS = ['AGENT.md'];
 
 // git merge / git commit 需要 committer 身份，而 actions/checkout 只做检出、不配置身份。
 // 以前 merge 在这里直接报 Committer identity unknown，随后被上层 catch 吞成一行
@@ -83,7 +85,8 @@ function abortMerge(cwd) {
 
 /**
  * 把上游 main 合并进当前分支，让 fork 的历史始终包含上游提交。
- * 只允许生成文件冲突（调用方会用最新上游内容重写它），其它冲突一律 abort。
+ * 只允许生成文件冲突（调用方会用最新上游内容重写它）与 AGENT.md 冲突
+ * （采用上游版本），其它冲突一律 abort。
  *
  * 返回 true 表示产生了待提交的合并（MERGE_HEAD 存在）。
  */
@@ -110,7 +113,8 @@ function mergeUpstream(cwd) {
   if (!merged.ok) {
     const unmerged = gitTry(['diff', '--name-only', '--diff-filter=U'], cwd);
     const conflicts = unmerged.ok && unmerged.out ? unmerged.out.split('\n').filter(Boolean) : [];
-    const unexpected = conflicts.filter((file) => file !== GENERATED_FILE && !file.startsWith(WORKFLOW_PREFIX));
+    const allowed = [GENERATED_FILE, ...UPSTREAM_WINS_CONFLICTS];
+    const unexpected = conflicts.filter((file) => !allowed.includes(file) && !file.startsWith(WORKFLOW_PREFIX));
 
     if (conflicts.length === 0 || unexpected.length > 0) {
       const detail = unexpected.length > 0 ? 'unexpected conflicts in ' + unexpected.join(', ') : merged.message;
@@ -118,7 +122,17 @@ function mergeUpstream(cwd) {
       throw new Error('upstream merge failed: ' + detail);
     }
 
-    console.log('[sync] conflicts limited to ' + GENERATED_FILE + ', it will be regenerated.');
+    for (const file of conflicts) {
+      if (UPSTREAM_WINS_CONFLICTS.includes(file)) {
+        git(['checkout', '--theirs', '--', file], cwd);
+        git(['add', '--', file], cwd);
+        console.log('[sync] conflict in ' + file + ' resolved with upstream version.');
+      }
+    }
+
+    if (conflicts.includes(GENERATED_FILE)) {
+      console.log('[sync] conflicts limited to ' + GENERATED_FILE + ', it will be regenerated.');
+    }
   }
 
   keepOwnWorkflows(cwd);
