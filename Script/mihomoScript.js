@@ -101,9 +101,6 @@ const prefixRules = [
   'RULE-SET,nvidia_cn,直连',
   'RULE-SET,apple_cn,直连',
   'RULE-SET,microsoft_cn,直连',
-  'DOMAIN,fsend.cn,直连',
-  'DOMAIN,international-gfe.download.nvidia.com,直连',
-  'DOMAIN-SUFFIX,ctaiot.com,直连',
 ];
 
 // 此处添加自定义节点，填入下方[]内（可选，留空则不生成“自建节点”策略组）
@@ -1658,10 +1655,10 @@ const commonDnsKeywords = [
 ];
 
 // 国内外 DNS 定义
-const chinaDNS = ['223.5.5.5#DIRECT', '119.29.29.29#DIRECT'];
-const foreignDNS = ['1.1.1.1#默认代理', 'https://dns.google/dns-query#默认代理'];
-const defaultDNS = ['114.114.114.114#DIRECT', 'tls://223.5.5.5#DIRECT', 'https://1.12.12.12/dns-query#DIRECT'];
-const proxyServerDNS = ['114.114.114.114#DIRECT', 'tls://223.5.5.5#DIRECT', 'https://doh.pub/dns-query#DIRECT'];
+const chinaDns = ['223.5.5.5#DIRECT', '119.29.29.29#DIRECT'];
+const foreignDns = ['1.1.1.1#默认代理', 'https://dns.google/dns-query#默认代理'];
+const defaultDns = ['114.114.114.114#DIRECT', 'tls://223.5.5.5#DIRECT', 'https://1.12.12.12/dns-query#DIRECT'];
+const proxyServerDns = ['114.114.114.114#DIRECT', 'tls://223.5.5.5#DIRECT', 'https://doh.pub/dns-query#DIRECT'];
 
 /**
  * hosts 匹配优先级：精确 > +. > . > *（同级按出现顺序）
@@ -1896,12 +1893,12 @@ function isIpAddress(server) {
   const value = server.trim();
   if (value.length === 0) return false;
 
-  const isIPv4 = (str) => {
+  const isIpv4 = (str) => {
     const octets = str.split('.');
     return octets.length === 4 && octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
   };
 
-  if (isIPv4(value)) return true;
+  if (isIpv4(value)) return true;
 
   let candidate = value;
   if (candidate.startsWith('[') && candidate.endsWith(']')) {
@@ -1918,7 +1915,7 @@ function isIpAddress(server) {
   const sections = candidate.split('::');
   if (sections.length > 2) return false;
 
-  const countGroups = (section, allowIPv4Tail) => {
+  const countGroups = (section, allowIpv4Tail) => {
     if (section.length === 0) return 0;
 
     const tokens = section.split(':');
@@ -1926,8 +1923,8 @@ function isIpAddress(server) {
 
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      if (i === tokens.length - 1 && allowIPv4Tail && token.includes('.')) {
-        if (!isIPv4(token)) return null;
+      if (i === tokens.length - 1 && allowIpv4Tail && token.includes('.')) {
+        if (!isIpv4(token)) return null;
         groups += 2;
       } else if (/^[0-9a-fA-F]{1,4}$/.test(token)) {
         groups += 1;
@@ -2193,7 +2190,7 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
     );
   };
 
-  const privateDNS = [
+  const privateDns = [
     ...new Set(
       [...toNonEmptyList(originalDnsConfig['nameserver']), ...proxyServerNameservers]
         .map(stripDnsSuffix)
@@ -2213,11 +2210,11 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
     nodeDomainPolicies[domain] = Array.isArray(dns) ? dnsList : dnsList[0];
   }
 
-  if (privateDNS.length > 0) {
+  if (privateDns.length > 0) {
     const coveredPatterns = Object.keys(nodeDomainPolicies);
     for (const domain of proxyDomains) {
       if (!coveredPatterns.some((pattern) => matchDomainPattern(pattern, domain))) {
-        nodeDomainPolicies[domain] = privateDNS;
+        nodeDomainPolicies[domain] = privateDns;
       }
     }
   }
@@ -2248,19 +2245,19 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
       ...(minimalModeEnabled ? [] : ruleOptionsEnable['FCM'] ? ['rule-set:googlefcm'] : []),
       ...proxyFakeIpFilter,
     ],
-    'default-nameserver': defaultDNS,
-    'proxy-server-nameserver': proxyServerDNS,
+    'default-nameserver': defaultDns,
+    'proxy-server-nameserver': proxyServerDns,
     ...(Object.keys(proxyServerPolicy).length > 0 && {
       'proxy-server-nameserver-policy': proxyServerPolicy,
     }),
-    nameserver: foreignDNS,
+    nameserver: foreignDns,
     'nameserver-policy': {
       '*': 'system',
       'rule-set:private': 'system',
       'rule-set:douyin': ['180.184.1.1#DIRECT', '180.184.2.2#DIRECT'],
-      'rule-set:cn': chinaDNS,
+      'rule-set:cn': chinaDns,
     },
-    'direct-nameserver': chinaDNS,
+    'direct-nameserver': chinaDns,
     'direct-nameserver-follow-policy': true,
   };
 
