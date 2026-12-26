@@ -6,7 +6,7 @@ const { withOptions } = require('../lib/options');
  * 纯函数单元测试，四个脚本共用。
  * 覆盖：matchDomainPattern / getMatchedNodeGroups / toMatchableName / normalizeProxyName /
  *      buildCustomGroup / fixDialerProxy / applyHostsToProxies / stripDnsSuffix / isIpAddress /
- *      isLoopbackHost / isCommonDns / simplifyDomainPolicy
+ *      isLoopbackHost / shouldFilterDns / simplifyDomainPolicy
  *
  * @param {object} h 测试执行器（Harness 实例）
  * @param {object} api 已加载脚本导出的符号集合
@@ -77,7 +77,7 @@ function runUnitTests(h, api) {
     h.assert(!matched('🇸🇬 新加坡 06').includes('家宽节点'));
   });
 
-  h.section('单元测试 · toMatchableName（仅供匹配的不可见字符剥离）');
+  h.section('单元测试 · toMatchableName（零宽/不可见字符剥离）');
   h.test('剥离零宽/不可见字符', () => h.assertEqual(api.toMatchableName('H\u200BK\u200B \u200B0\u200B1'), 'HK 01'));
   h.test('剥离双向控制符 / 隐形运算符 / 隔离符', () =>
     h.assertEqual(api.toMatchableName('H\u202AK\u2060\u2063\u2066J\u2069P\u00AD \u180E01'), 'HKJP 01'),
@@ -99,6 +99,15 @@ function runUnitTests(h, api) {
   h.test('已有国旗保持不变', () => h.assertEqual(api.normalizeProxyName({ name: '🇭🇰 香港 01' }).name, '🇭🇰 香港 01'));
   h.test('多余空格被折叠', () => h.assertEqual(api.normalizeProxyName({ name: '日本  大阪' }).name, '🇯🇵 日本 大阪'));
   h.test('无法识别地区保持原名', () => h.assertEqual(api.normalizeProxyName({ name: '随机' }).name, '随机'));
+  h.test('剥离零宽/不可见字符后再补国旗', () =>
+    h.assertEqual(api.normalizeProxyName({ name: 'H\u200BK\u200B \u200B0\u200B1' }).name, '🇭🇰 HK 01'),
+  );
+  h.test('剥离不可见字符后折叠空格', () =>
+    h.assertEqual(api.normalizeProxyName({ name: '\u200B日本\u200B  大阪\u3164' }).name, '🇯🇵 日本 大阪'),
+  );
+  h.test('仅含零宽/不可见字符时保留原名兜底', () =>
+    h.assertEqual(api.normalizeProxyName({ name: '\u200B\uFEFF' }).name, '\u200B\uFEFF'),
+  );
 
   h.section('单元测试 · buildCustomGroup（自定义节点组）');
   const mkCustomProxy = (name) => ({
@@ -297,7 +306,7 @@ function runUnitTests(h, api) {
     }
   });
 
-  h.section('单元测试 · isCommonDns（公共 DNS / 本地 DNS 过滤）');
+  h.section('单元测试 · shouldFilterDns（公共 DNS / 本地 DNS 过滤）');
   const noListen = { host: '', port: '' };
   const nonLoopbackListen = { host: '10.0.0.1', port: '7874' };
   h.test('system、常见公共 DNS、本地回环与本地监听判定为需过滤', () => {
@@ -315,9 +324,9 @@ function runUnitTests(h, api) {
       'udp://[::ffff:127.0.0.1]:5353',
       'udp://[::ffff:7f00:1]:5353',
     ]) {
-      h.assert(api.isCommonDns(value, noListen), `${JSON.stringify(value)} 应判定为需过滤`);
+      h.assert(api.shouldFilterDns(value, noListen), `${JSON.stringify(value)} 应判定为需过滤`);
     }
-    h.assert(api.isCommonDns('udp://10.0.0.1:7874', nonLoopbackListen), '与 listen host/port 一致的 DNS 应过滤');
+    h.assert(api.shouldFilterDns('udp://10.0.0.1:7874', nonLoopbackListen), '与 listen host/port 一致的 DNS 应过滤');
   });
   h.test('空值、私有 DNS 与非匹配的本地监听地址不做过滤', () => {
     for (const value of [
@@ -327,7 +336,7 @@ function runUnitTests(h, api) {
       'https://private.example.org/dns-query?tag=doh.pub',
       'udp://10.0.0.1:5353',
     ]) {
-      h.assert(!api.isCommonDns(value, nonLoopbackListen), `${JSON.stringify(value)} 不应判定为需过滤`);
+      h.assert(!api.shouldFilterDns(value, nonLoopbackListen), `${JSON.stringify(value)} 不应判定为需过滤`);
     }
   });
 
