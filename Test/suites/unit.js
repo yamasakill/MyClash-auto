@@ -58,8 +58,8 @@ function runUnitTests(h, api) {
     h.assert(n.includes('香港'));
   });
   h.test('无地区关键词 → 空结果', () => h.assertEqual(matched('随便测试名称').length, 0));
-  h.test('夹零宽字符不影响倍率匹配', () => {
-    const n = matched('\u200B日本\u200B 0.3\u200Bx 流量');
+  h.test('夹零宽字符剥离后不影响倍率匹配', () => {
+    const n = matched(api.toMatchableName('\u200B日本\u200B 0.3\u200Bx 流量'));
     h.assert(n.includes('低倍率节点'), '应识别为低倍率节点');
     h.assert(n.includes('日本'));
   });
@@ -75,6 +75,11 @@ function runUnitTests(h, api) {
   h.test('非家宽名称不误判', () => {
     h.assert(!matched('美国 01').includes('家宽节点'));
     h.assert(!matched('🇸🇬 新加坡 06').includes('家宽节点'));
+  });
+  h.test('“下载”不再作为低倍率关键词', () => {
+    h.assert(!matched('游戏下载 3x').includes('低倍率节点'), '下载 3x 不应判为低倍率');
+    h.assert(matched('游戏下载 3x').includes('高倍率节点'), '下载 3x 仍应判为高倍率');
+    h.assert(!matched('游戏下载').includes('低倍率节点'), '仅含下载不应判为低倍率');
   });
 
   h.section('单元测试 · toMatchableName（零宽/不可见字符剥离）');
@@ -108,6 +113,10 @@ function runUnitTests(h, api) {
   h.test('仅含零宽/不可见字符时保留原名兜底', () =>
     h.assertEqual(api.normalizeProxyName({ name: '\u200B\uFEFF' }).name, '\u200B\uFEFF'),
   );
+  h.test('仅含国旗 → 只保留国旗，不留尾随空格', () => {
+    h.assertEqual(api.normalizeProxyName({ name: '🇭🇰' }).name, '🇭🇰');
+    h.assertEqual(api.normalizeProxyName({ name: '🇭🇰  ' }).name, '🇭🇰');
+  });
 
   h.section('单元测试 · buildCustomGroup（自定义节点组）');
   const mkCustomProxy = (name) => ({
@@ -142,6 +151,28 @@ function runUnitTests(h, api) {
       h.assertThrows(() => api.buildCustomGroup([], []), /启用失败，请在脚本中添加自定义节点后尝试/),
     ),
   );
+  h.test('自定义节点缺少有效 name → 抛出明确错误', () => {
+    for (const invalid of [{}, { name: '' }, { name: '   ' }, { name: 123 }]) {
+      h.assertThrows(() => api.buildCustomGroup([], [invalid]), /自定义节点配置无效：第 1 个节点缺少有效的 name/);
+    }
+    h.assertThrows(
+      () => api.buildCustomGroup([], [mkCustomProxy('自建-正常'), { name: '' }]),
+      /自定义节点配置无效：第 2 个节点缺少有效的 name/,
+    );
+  });
+  h.test('未启用链式代理：移除自定义节点的 dialer-proxy 参数', () => {
+    const r = api.buildCustomGroup(
+      [mkCustomProxy('🇭🇰 香港 01')],
+      [
+        { ...mkCustomProxy('自建-落地'), 'dialer-proxy': '香港 01' },
+        { ...mkCustomProxy('自建-备用'), 'dialer-proxy': '不存在的目标' },
+        mkCustomProxy('自建-无引用'),
+      ],
+    );
+    h.assert(!('dialer-proxy' in r.customProxies[0]), '应移除 dialer-proxy');
+    h.assert(!('dialer-proxy' in r.customProxies[1]), '应移除无法解析的 dialer-proxy');
+    h.assert(!('dialer-proxy' in r.customProxies[2]), '原本无 dialer-proxy 不受影响');
+  });
 
   h.section('单元测试 · fixDialerProxy（dialer-proxy 引用修复）');
   const renameMap = new Map([['旧名', '新名']]);
@@ -151,6 +182,25 @@ function runUnitTests(h, api) {
     h.assert(!('dialer-proxy' in api.fixDialerProxy({ 'dialer-proxy': '从未存在' }, ...fixArgs))),
   );
   h.test('无引用字段 → 原样返回', () => h.assertEqual(api.fixDialerProxy({ name: 'x' }, ...fixArgs).name, 'x'));
+  h.test('引用为空值或空白 → 移除引用并保留其他字段', () => {
+    for (const value of ['', '   ', null, 123]) {
+      const out = api.fixDialerProxy({ name: 'x', 'dialer-proxy': value }, ...fixArgs);
+      h.assert(!('dialer-proxy' in out), `dialer-proxy=${JSON.stringify(value)} 应被移除`);
+      h.assertEqual(out.name, 'x');
+    }
+  });
+  h.test('目标首尾带空白 → 按 trim 后解析并写回解析结果', () => {
+    h.assertEqual(api.fixDialerProxy({ name: 'x', 'dialer-proxy': ' 旧名 ' }, ...fixArgs)['dialer-proxy'], '新名');
+    h.assertEqual(api.fixDialerProxy({ name: 'x', 'dialer-proxy': ' 存活名 ' }, ...fixArgs)['dialer-proxy'], '存活名');
+  });
+  h.test('引用自身 → 移除引用', () => {
+    h.assert(!('dialer-proxy' in api.fixDialerProxy({ name: '新名', 'dialer-proxy': '新名' }, ...fixArgs)));
+    h.assert(!('dialer-proxy' in api.fixDialerProxy({ name: '新名', 'dialer-proxy': ' 新名 ' }, ...fixArgs)));
+  });
+  h.test('引用经改名后指向自身 → 移除引用', () => {
+    const out = api.fixDialerProxy({ name: '新名', 'dialer-proxy': '旧名' }, ...fixArgs);
+    h.assert(!('dialer-proxy' in out), '改名后自引用应被移除');
+  });
 
   h.section('单元测试 · applyHostsToProxies（hosts 映射改写节点 server）');
   // 与 buildDnsAndHostsConfig 调用方式一致
@@ -208,6 +258,20 @@ function runUnitTests(h, api) {
     for (const value of ['#DIRECT', '#direct', '#直连', '#proxy', '  #DIRECT  ']) {
       h.assertEqual(api.stripDnsSuffix(value), '');
     }
+  });
+
+  h.section('单元测试 · toNonEmptyList / normalizeDnsList（字段清洗与 DNS 归一化）');
+  h.test('toNonEmptyList：统一为列表、剔除空白项并去除字符串首尾空白', () => {
+    h.assertDeep(api.toNonEmptyList('  a  '), ['a']);
+    h.assertDeep(api.toNonEmptyList(['  a  ', '   ', '', ' b ']), ['a', 'b']);
+    h.assertDeep(api.toNonEmptyList(undefined), []);
+  });
+  h.test('normalizeDnsList：去除首尾空白、剥离 # 后缀并剔除空项', () => {
+    h.assertDeep(api.normalizeDnsList(['  1.1.1.1  ', '  https://dns.example.com/dns-query  ', '  #DIRECT  ']), [
+      '1.1.1.1',
+      'https://dns.example.com/dns-query',
+    ]);
+    h.assertDeep(api.normalizeDnsList('  223.5.5.5  '), ['223.5.5.5']);
   });
 
   h.section('单元测试 · isIpAddress（IP 地址严格校验）');
@@ -383,6 +447,102 @@ function runUnitTests(h, api) {
         'example.com': 'https://dns.example/dns-query',
       }),
       { 'example.com': 'https://dns.example/dns-query' },
+    ),
+  );
+  h.test('多级后缀（com.cn / co.jp）同 DNS 子域 → 按层级合并，不吞掉自身与其他注册域', () => {
+    const dns = 'https://dns.example/dns-query';
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        'foo.com.cn': dns,
+        'a.foo.com.cn': dns,
+        'b.foo.com.cn': dns,
+        'c.bar.com.cn': dns,
+        'x.foo.co.jp': dns,
+        'y.foo.co.jp': dns,
+      }),
+      {
+        'foo.com.cn': dns,
+        '.foo.com.cn': dns,
+        'c.bar.com.cn': dns,
+        '.foo.co.jp': dns,
+      },
+    );
+  });
+  h.test('2 字母 ccTLD 的两段后缀（foo.io）不自动合并 → 保留精确规则', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        'a.foo.io': 'https://dns.example/dns-query',
+        'b.foo.io': 'https://dns.example/dns-query',
+      }),
+      {
+        'a.foo.io': 'https://dns.example/dns-query',
+        'b.foo.io': 'https://dns.example/dns-query',
+      },
+    ),
+  );
+  h.test('同一公共后缀下的不同注册域（foo.com.cn / bar.com.cn）不合并', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        'a.foo.com.cn': 'https://dns.example/dns-query',
+        'b.bar.com.cn': 'https://dns.example/dns-query',
+      }),
+      {
+        'a.foo.com.cn': 'https://dns.example/dns-query',
+        'b.bar.com.cn': 'https://dns.example/dns-query',
+      },
+    ),
+  );
+  h.test('同后缀下 DNS 不一致 → 不合并，保留精确规则', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        'a.foo.com.cn': 'https://dns-a.example/dns-query',
+        'b.foo.com.cn': 'https://dns-a.example/dns-query',
+        'c.foo.com.cn': 'https://dns-b.example/dns-query',
+      }),
+      {
+        'a.foo.com.cn': 'https://dns-a.example/dns-query',
+        'b.foo.com.cn': 'https://dns-a.example/dns-query',
+        'c.foo.com.cn': 'https://dns-b.example/dns-query',
+      },
+    ),
+  );
+  h.test('输入中的 . 规则原样保留，不被合并结果覆盖', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        '.example.com': 'https://policy.example/dns-query',
+        'a.example.com': 'https://dns.example/dns-query',
+        'b.example.com': 'https://dns.example/dns-query',
+      }),
+      {
+        '.example.com': 'https://policy.example/dns-query',
+        'a.example.com': 'https://dns.example/dns-query',
+        'b.example.com': 'https://dns.example/dns-query',
+      },
+    ),
+  );
+  h.test('输入中的 +. / * 规则原样保留', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        '+.example.com': 'https://plus.example/dns-query',
+        '*.example.org': 'https://star.example/dns-query',
+      }),
+      {
+        '+.example.com': 'https://plus.example/dns-query',
+        '*.example.org': 'https://star.example/dns-query',
+      },
+    ),
+  );
+  h.test('后缀本身与子域 DNS 不同 → apex 精确保留，子域仍可合并', () =>
+    h.assertDeep(
+      api.simplifyDomainPolicy({
+        'example.com': 'https://apex.example/dns-query',
+        'a.example.com': 'https://sub.example/dns-query',
+        'b.example.com': 'https://sub.example/dns-query',
+      }),
+      {
+        'example.com': 'https://apex.example/dns-query',
+        '.example.com': 'https://sub.example/dns-query',
+      },
     ),
   );
 }
