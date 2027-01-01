@@ -301,6 +301,56 @@ function runIntegrationTests(h, api, fx, loadScript, script) {
     h.assertEqual(us['dialer-proxy'], '🇭🇰 HK 01', 'dialer-proxy 应同步为剥离后的名字');
   });
 
+  // ---------------- 分流组规则顺序 ----------------
+  h.section('集成测试 · 分流组规则顺序');
+  h.test('附加规则排在对应规则集 RULE-SET 规则之前', () => {
+    const out = api.main(fx.typicalSubscription());
+    const aiExtra = out.rules.indexOf('DOMAIN,cdn.usefathom.com,AI');
+    const aiRuleSet = out.rules.indexOf('RULE-SET,ai,AI');
+    h.assert(aiExtra !== -1 && aiRuleSet !== -1, 'AI 附加规则与规则集规则应同时存在');
+    h.assert(aiExtra < aiRuleSet, 'AI 附加规则应排在规则集规则之前');
+
+    const embyProcess = out.rules.indexOf('PROCESS-NAME,HillsLite.exe,Emby');
+    const embyRuleSet = out.rules.indexOf('RULE-SET,emby,Emby');
+    if (embyRuleSet !== -1) {
+      h.assert(embyProcess !== -1 && embyProcess < embyRuleSet, 'Emby 进程规则应排在规则集规则之前');
+    }
+  });
+
+  // ---------------- 分流组自定义规则集 ----------------
+  h.section('集成测试 · 分流组自定义规则集');
+  h.test('providers 追加额外规则集并在 rules 手写对应规则', () => {
+    const customApi = loadScript(scriptFile, (code) =>
+      code.replace(
+        "createFunctionalGroupConfig('Google', { ruleSetName: 'google', ipRuleSetName: 'google', icon: 'Google' })",
+        `createFunctionalGroupConfig('Google', {
+          ruleSetName: 'google',
+          ipRuleSetName: 'google',
+          icon: 'Google',
+          providers: { google_extra: createDomainRuleProvider('google-extra', 'google_extra') },
+          rules: ['RULE-SET,google_extra,Google'],
+        })`,
+      ),
+    );
+    const out = customApi.main(fx.typicalSubscription());
+    const extraProvider = out['rule-providers'].google_extra;
+    h.assert(extraProvider, '额外 provider 应输出到 rule-providers');
+    h.assert(extraProvider.url.endsWith('/geosite/google-extra.mrs'), '额外 provider 应按规则集工厂生成 url');
+    h.assertEqual(extraProvider.path, './ruleset/google_extra.mrs');
+    h.assertEqual(extraProvider.behavior, 'domain');
+    h.assertEqual(out['rule-providers'].google.path, './ruleset/google.mrs', '默认 provider 不应被改动');
+    const extraRule = out.rules.indexOf('RULE-SET,google_extra,Google');
+    const defaultRule = out.rules.indexOf('RULE-SET,google,Google');
+    h.assert(extraRule !== -1 && defaultRule !== -1, '额外规则与默认规则应同时存在');
+    h.assert(extraRule < defaultRule, '额外规则应排在默认规则之前');
+    const policy = out.dns['nameserver-policy'];
+    h.assertDeep(
+      policy['rule-set:google_extra'],
+      policy['rule-set:google'],
+      '额外 domain provider 应写入该组的 nameserver-policy',
+    );
+  });
+
   // ---------------- GLOBAL 策略组 ----------------
   h.section('集成测试 · GLOBAL 策略组');
   h.test('GLOBAL 聚合所有策略组', () => {
@@ -1096,6 +1146,108 @@ function runIntegrationTests(h, api, fx, loadScript, script) {
       }),
     );
   }
+  // Bettbox 等客户端支持把配置名称作为 main 的第二个参数传入；仅 mihomo 版声明 Bettbox 契约
+  if (api.Compatible_With_Bettbox) {
+    h.test('合并订阅时区分节点组：默认关闭，传入配置名称也不改名', () => {
+      h.assertEqual(api.ruleOptionsEnable.合并订阅时区分节点组, false, '配置名称后缀开关应默认关闭');
+      const out = api.main(fx.typicalSubscription(), '测试机场');
+      h.assert(groupByName(out['proxy-groups'], '香港'), '默认关闭时节点组名称应保持不变');
+      h.assert(!out['proxy-groups'].some((g) => g.name.includes('测试')), '默认关闭时不应附加配置名称');
+    });
+    h.test('合并订阅时区分节点组=true → 节点组及关联引用统一追加“-配置名称”', () =>
+      withOptions(api, { 合并订阅时区分节点组: true }, () => {
+        const out = api.main(fx.typicalSubscription(), '测试机场');
+        const groups = out['proxy-groups'];
+        const names = groups.map((g) => g.name);
+        for (const base of ['香港', '日本', '美国', '新加坡', '台湾', '低倍率节点', '高倍率节点']) {
+          h.assert(names.includes(`${base}-测试机场`), `${base} 组应追加“-测试机场”后缀`);
+          h.assert(!names.includes(base), `不应保留未加后缀的 ${base} 组`);
+        }
+        h.assert(names.includes('香港-测试机场-自动选择'), '自动选择组应基于重命名后的节点组生成');
+        for (const groupName of ['默认代理', '漏网之鱼', 'GLOBAL']) {
+          const groupProxies = groupByName(groups, groupName).proxies;
+          h.assert(groupProxies.includes('香港-测试机场'), `${groupName} 应引用重命名后的香港组`);
+          h.assert(!groupProxies.includes('香港'), `${groupName} 不应引用未重命名的香港组`);
+        }
+        h.assertEqual(groupByName(groups, 'AI')['default-selected'], '美国-测试机场', '默认选中应指向重命名后的地区组');
+        h.assert(names.includes('默认代理') && names.includes('直连'), '基础策略组与分流策略组不应追加配置名称');
+        h.assert(groupByName(groups, '香港-测试机场').proxies.includes('🇭🇰 香港 01 | 中转'), '组内节点成员不应改名');
+        verifyOutputInvariants(h, api, out, '配置名称后缀');
+      }),
+    );
+    h.test('合并订阅时区分节点组=true → 不传或传入无效配置名称时保持原名', () =>
+      withOptions(api, { 合并订阅时区分节点组: true }, () => {
+        const outWithoutArg = api.main(fx.minimalSubscription());
+        h.assert(groupByName(outWithoutArg['proxy-groups'], '香港'), '未传入第二参数时应保持原组名');
+        h.assert(!outWithoutArg['proxy-groups'].some((g) => g.name.endsWith('-')), '未传入第二参数时不应追加空后缀');
+        for (const profileName of [undefined, null, '', '   ', 123]) {
+          const out = api.main(fx.minimalSubscription(), profileName);
+          h.assert(groupByName(out['proxy-groups'], '香港'), `配置名称 ${String(profileName)} 时应保持原组名`);
+          h.assert(
+            !out['proxy-groups'].some((g) => g.name.endsWith('-')),
+            `配置名称 ${String(profileName)} 时不应追加空后缀`,
+          );
+        }
+      }),
+    );
+    h.test('合并订阅时区分节点组=true → 使用完整配置名称并去除首尾空白', () =>
+      withOptions(api, { 合并订阅时区分节点组: true }, () => {
+        const ascii = api.main(fx.minimalSubscription(), '  MyAirport  ');
+        h.assert(groupByName(ascii['proxy-groups'], '香港-MyAirport'), '应使用去除首尾空白后的完整配置名称');
+        const singleChar = api.main(fx.minimalSubscription(), 'A');
+        h.assert(groupByName(singleChar['proxy-groups'], '香港-A'), '单字符配置名称应完整保留');
+        const emoji = api.main(fx.minimalSubscription(), '😀测试');
+        h.assert(groupByName(emoji['proxy-groups'], '香港-😀测试'), '应完整保留 Unicode 配置名称');
+      }),
+    );
+    h.test('合并订阅时区分节点组=true → “其他节点”组同样追加后缀并同步引用', () =>
+      withOptions(api, { 合并订阅时区分节点组: true }, () => {
+        const out = api.main(fx.homeBroadbandSubscription(), '机场甲');
+        const other = groupByName(out['proxy-groups'], '其他节点-机场甲');
+        h.assert(other, '其他节点组应追加完整配置名称后缀');
+        h.assert(!groupByName(out['proxy-groups'], '其他节点'), '不应保留未加后缀的其他节点组');
+        h.assert(
+          groupByName(out['proxy-groups'], '漏网之鱼').proxies.includes('其他节点-机场甲'),
+          '漏网之鱼应引用重命名后的其他节点组',
+        );
+      }),
+    );
+    h.test(
+      '合并订阅时区分节点组=true → 新版 Bettbox 非合并订阅（BettboxContext.isAggregation=false）不追加后缀',
+      () => {
+        const nonAggregationApi = loadScript(
+          scriptFile,
+          (code) => `const BettboxContext = { isAggregation: false, members: [] };\n${code}`,
+        );
+        withOptions(nonAggregationApi, { 合并订阅时区分节点组: true }, () => {
+          const out = nonAggregationApi.main(fx.minimalSubscription(), '测试机场');
+          h.assert(groupByName(out['proxy-groups'], '香港'), '非合并订阅时应保持原节点组名称');
+          h.assert(!out['proxy-groups'].some((g) => g.name.includes('测试机场')), '非合并订阅时不应追加配置名称后缀');
+        });
+      },
+    );
+    h.test('合并订阅时区分节点组=true → 新版 Bettbox 合并订阅（BettboxContext.isAggregation=true）正常追加后缀', () => {
+      const aggregationApi = loadScript(
+        scriptFile,
+        (code) =>
+          `const BettboxContext = { isAggregation: true, members: [{ id: 'p1', name: '测试机场', prefix: '' }] };\n${code}`,
+      );
+      withOptions(aggregationApi, { 合并订阅时区分节点组: true }, () => {
+        const out = aggregationApi.main(fx.minimalSubscription(), '测试机场');
+        h.assert(groupByName(out['proxy-groups'], '香港-测试机场'), '合并订阅时应追加配置名称后缀');
+        h.assert(
+          groupByName(out['proxy-groups'], '香港-测试机场').proxies.includes('香港-测试机场-自动选择'),
+          '自动选择组名应同步追加后缀',
+        );
+      });
+    });
+    h.test('合并订阅时区分节点组=true → 极简国内外分流模式不生成节点组，不受影响', () =>
+      withOptions(api, { 合并订阅时区分节点组: true, 极简国内外分流模式: true }, () => {
+        const out = api.main(fx.minimalSubscription(), '测试机场');
+        h.assert(!out['proxy-groups'].some((g) => g.name.includes('测试')), '极简模式不应出现配置名称后缀');
+      }),
+    );
+  }
   h.test('地区组开关：五个地区均可独立关闭，且节点引用同步更新', () => {
     for (const region of ['香港', '日本', '美国', '新加坡', '台湾']) {
       withOptions(api, { [region]: false }, () => {
@@ -1194,12 +1346,24 @@ function runIntegrationTests(h, api, fx, loadScript, script) {
       );
     }),
   );
-  h.test('关闭地区后分流组的默认选中回退', () => {
+  h.test('关闭地区后分流组的默认选中按候选顺序回退', () => {
     const aiOf = (out) => groupByName(out['proxy-groups'], 'AI');
     h.assertEqual(aiOf(api.main(fx.typicalSubscription()))['default-selected'], '美国', '默认选中美国');
     withOptions(api, { 美国: false }, () => {
       const out = api.main(fx.typicalSubscription());
-      h.assert(!('default-selected' in aiOf(out)), '美国地区关闭后不应再写默认选中');
+      h.assertEqual(aiOf(out)['default-selected'], '台湾', '美国关闭后应回退到台湾');
+    });
+    withOptions(api, { 美国: false, 台湾: false }, () => {
+      const out = api.main(fx.typicalSubscription());
+      h.assertEqual(aiOf(out)['default-selected'], '新加坡', '美国、台湾关闭后应回退到新加坡');
+    });
+    withOptions(api, { 美国: false, 台湾: false, 新加坡: false }, () => {
+      const out = api.main(fx.typicalSubscription());
+      h.assertEqual(aiOf(out)['default-selected'], '日本', '美国、台湾、新加坡关闭后应回退到日本');
+    });
+    withOptions(api, { 美国: false, 台湾: false, 新加坡: false, 日本: false }, () => {
+      const out = api.main(fx.typicalSubscription());
+      h.assert(!('default-selected' in aiOf(out)), '候选地区全部关闭后不应再写默认选中');
     });
   });
   // 韩国地区组只有全量版定义（精简版无该地区与开关），按脚本声明的地区列表决定是否注册用例
